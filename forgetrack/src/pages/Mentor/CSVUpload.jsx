@@ -22,24 +22,30 @@ export const CSVUpload = () => {
 
   // File State
   const [file, setFile] = useState(null);
+  const [sheets, setSheets] = useState([]); // [{name, data}]
+  const [selectedSheets, setSelectedSheets] = useState([]); // [name]
   const [rawHeaders, setRawHeaders] = useState([]);
   const [rawData, setRawData] = useState([]);
   const [fileStats, setFileStats] = useState({ rows: 0, cols: 0, size: 0 });
 
   // AI Mapping State
   const [mapping, setMapping] = useState({});
+  const [classDays, setClassDays] = useState(['Monday', 'Wednesday', 'Friday']);
   const [detectedFormat, setDetectedFormat] = useState({
     date_format: 'DD/M/YY',
     attendance_convention: 'TRUE/FALSE',
     is_pivoted: false,
-    date_columns: []
+    date_columns: [],
+    missing_headers: false,
+    default_date: new Date().toISOString().split('T')[0]
   });
   const [mappingLoading, setMappingLoading] = useState(false);
   const [mappingError, setMappingError] = useState(null);
 
-  // Validation State
+  // Validation & Conflict State
   const [candidates, setCandidates] = useState([]);
-  const [validationStats, setValidationStats] = useState({ clean: 0, warning: 0, error: 0 });
+  const [conflicts, setConflicts] = useState([]);
+  const [validationStats, setValidationStats] = useState({ clean: 0, warning: 0, error: 0, conflict: 0 });
   const [existingStudents, setExistingStudents] = useState([]);
 
   // Import State
@@ -86,39 +92,90 @@ export const CSVUpload = () => {
           setRawHeaders(results.meta.fields || []);
           setRawData(results.data || []);
           setFileStats({ rows: results.data.length, cols: (results.meta.fields || []).length, size: f.size });
+          setSheets([{ name: 'Main', data: results.data, headers: results.meta.fields || [] }]);
+          setSelectedSheets(['Main']);
         }
       });
     } else if (f.name.endsWith('.xlsx')) {
       const reader = new FileReader();
       reader.onload = (evt) => {
-        const bstr = evt.target.result;
-        const wb = XLSX.read(bstr, { type: 'binary' });
-        const wsname = wb.SheetNames[0];
-        const ws = wb.Sheets[wsname];
-        const data = XLSX.utils.sheet_to_json(ws, { defval: "" });
-        if (data.length > 0) {
-          const headers = Object.keys(data[0]);
-          setRawHeaders(headers);
-          setRawData(data);
-          setFileStats({ rows: data.length, cols: headers.length, size: f.size });
+        try {
+          const dataArr = new Uint8Array(evt.target.result);
+          const wb = XLSX.read(dataArr, { type: 'array' });
+          const allSheets = wb.SheetNames.map(name => {
+            const ws = wb.Sheets[name];
+            // Get all rows as 2D array first to find the header row
+            const rows = XLSX.utils.sheet_to_json(ws, { header: 1, defval: "" });
+            
+            // Find the first row that looks like it has headers (contains Name, USN, or many columns)
+            let headerIdx = 0;
+            for (let i = 0; i < Math.min(rows.length, 10); i++) {
+              const row = rows[i];
+              const hasKeywords = row.some(cell => {
+                const s = String(cell).toLowerCase();
+                return s.includes('name') || s.includes('usn') || s.includes('date') || s.includes('email');
+              });
+              if (hasKeywords) {
+                headerIdx = i;
+                break;
+              }
+            }
+
+            // Slice rows from the header row onwards
+            const headerRow = rows[headerIdx];
+            const dataRows = rows.slice(headerIdx + 1);
+            
+            // Convert to JSON objects using the detected header row
+            const data = dataRows.map(row => {
+              const obj = {};
+              headerRow.forEach((h, idx) => {
+                const key = h || `__EMPTY_${idx}`;
+                obj[key] = row[idx] || "";
+              });
+              return obj;
+            });
+
+            const headers = headerRow.filter(h => h).length > 0 ? headerRow.map((h, i) => h || `__EMPTY_${i}`) : [];
+            return { name, data, headers };
+          });
+          
+          if (allSheets.length === 0) throw new Error("No sheets found in Excel file");
+          
+          setSheets(allSheets);
+          setSelectedSheets([allSheets[0].name]);
+        } catch (err) {
+          console.error("XLSX Parse Error:", err);
+          alert("Failed to read Excel file: " + err.message);
         }
       };
-      reader.readAsBinaryString(f);
+      reader.readAsArrayBuffer(f);
     } else {
       alert("Only .csv or .xlsx allowed");
     }
   };
 
   const handleStep1Next = async () => {
+    if (file.name.endsWith('.xlsx') && selectedSheets.length === 0) {
+      alert("Please select at least one sheet");
+      return;
+    }
+
+    // Merge data from selected sheets
+    const selectedData = sheets.filter(s => selectedSheets.includes(s.name));
+    const mergedHeaders = [...new Set(selectedData.flatMap(s => s.headers))];
+    const mergedData = selectedData.flatMap(s => s.data);
+
+    setRawHeaders(mergedHeaders);
+    setRawData(mergedData);
     setStep(1);
-    await callAIAgent();
+    await callAIAgent(mergedHeaders, mergedData.slice(0, 5));
   };
 
   // --- STEP 2: AI AGENT ---
-  const callAIAgent = async () => {
-    if (!genAI) {
-      setMappingError("Gemini API key not configured. Please map manually.");
-      fallbackMapping();
+  const callAIAgent = async (headers, sample) => {
+    if (!genAI || import.meta.env.VITE_GEMINI_API_KEY === 'your_gemini_api_key') {
+      setMappingError("Gemini API key not configured or using placeholder. Using Smart Fallback mapping.");
+      fallbackMapping(headers);
       return;
     }
 
@@ -128,8 +185,14 @@ export const CSVUpload = () => {
     const systemPrompt = `You are a data mapping assistant for a bootcamp attendance tracker.
 We need to map CSV columns to these exact target fields: ${TARGET_FIELDS.join(', ')}.
 Analyze the headers and sample data. 
-Detect if the data is "pivoted" (dates are column headers, values are attendance markers).
-If pivoted, map all date headers to 'date'. Map student info (name, email, usn, etc) to their matching target fields. Map unknown/irrelevant columns to 'IGNORE'.
+
+CONSTRAINTS:
+1. Detect if the data is "pivoted" (dates are column headers, values are attendance markers).
+2. Detect "missing headers" (e.g., column headers are "Session 1", "Session 2" instead of dates).
+3. If headers are missing or not dates, flag "missing_headers": true and suggest date mappings if possible.
+4. The bootcamp usually has classes on: ${classDays.join(', ')}. Use this for date inference if needed.
+5. If pivoted, map all date/session columns to 'date'. Map student info (name, email, usn, etc) to their matching target fields. Map unknown/irrelevant columns to 'IGNORE'.
+
 Respond ONLY with valid JSON.
 Schema:
 {
@@ -137,99 +200,208 @@ Schema:
   "date_format": "DD/M/YY" | "YYYY-MM-DD" | "OTHER",
   "attendance_convention": "TRUE/FALSE" | "P/A" | "1/0" | "OTHER",
   "is_pivoted": true | false,
-  "date_columns": ["date1", "date2"] // only if is_pivoted
+  "missing_headers": true | false,
+  "date_columns": ["col1", "col2"],
+  "date_suggestions": { "col1": "YYYY-MM-DD", "col2": "YYYY-MM-DD" } // only if missing_headers
 }`;
 
     const userMessage = JSON.stringify({
-      headers: rawHeaders,
-      sample_data: rawData.slice(0, 5)
+      headers: headers,
+      sample_data: sample
     });
 
     try {
-      const model = genAI.getGenerativeModel({
-        model: "gemini-2.0-flash",
-        generationConfig: { responseMimeType: "application/json", temperature: 0 }
-      });
-      
-      const result = await model.generateContent([systemPrompt, userMessage]);
-      const jsonStr = result.response.text();
-      const response = JSON.parse(jsonStr);
+      console.log("Calling Gemini with headers:", headers);
+      const tryModels = ["gemini-1.5-flash", "gemini-1.5-flash-latest", "gemini-pro", "gemini-1.5-pro"];
+      let success = false;
+      let lastError = null;
 
-      // Validate mapping to ensure all returned target fields are valid
-      const cleanMapping = {};
-      rawHeaders.forEach(h => {
-        let mapped = response.mapping?.[h] || 'IGNORE';
-        if (!TARGET_FIELDS.includes(mapped) && mapped !== 'date') mapped = 'IGNORE';
-        cleanMapping[h] = mapped;
-      });
+      for (const modelName of tryModels) {
+        if (success) break;
+        try {
+          console.log(`Trying model: ${modelName} (v1)...`);
+          // Force v1 API version which is often more stable for these models
+          const model = genAI.getGenerativeModel({ model: modelName }, { apiVersion: 'v1' });
+          const result = await model.generateContent([systemPrompt, userMessage]);
+          let jsonStr = result.response.text();
+          
+          if (jsonStr.includes('```json')) {
+            jsonStr = jsonStr.split('```json')[1].split('```')[0].trim();
+          } else if (jsonStr.includes('```')) {
+            jsonStr = jsonStr.split('```')[1].split('```')[0].trim();
+          }
+          
+          const response = JSON.parse(jsonStr);
+          const cleanMapping = {};
+          rawHeaders.forEach(h => {
+            let mapped = response.mapping?.[h] || 'IGNORE';
+            if (!TARGET_FIELDS.includes(mapped) && mapped !== 'date') mapped = 'IGNORE';
+            cleanMapping[h] = mapped;
+          });
 
-      if (response.is_pivoted && response.date_columns) {
-        response.date_columns.forEach(dc => {
-          if (cleanMapping[dc]) cleanMapping[dc] = 'date';
-        });
+          if (response.is_pivoted && response.date_columns) {
+            response.date_columns.forEach(dc => {
+              if (cleanMapping[dc]) cleanMapping[dc] = 'date';
+            });
+          }
+
+          setMapping(cleanMapping);
+          setDetectedFormat({
+            date_format: response.date_format || 'DD/M/YY',
+            attendance_convention: response.attendance_convention || 'TRUE/FALSE',
+            is_pivoted: !!response.is_pivoted,
+            date_columns: response.date_columns || [],
+            missing_headers: !!response.missing_headers,
+            date_suggestions: response.date_suggestions || {}
+          });
+          success = true;
+          console.log(`Successfully mapped using ${modelName}`);
+        } catch (err) {
+          console.warn(`Model ${modelName} failed:`, err.message);
+          lastError = err;
+        }
       }
 
-      setMapping(cleanMapping);
-      setDetectedFormat({
-        date_format: response.date_format || 'DD/M/YY',
-        attendance_convention: response.attendance_convention || 'TRUE/FALSE',
-        is_pivoted: !!response.is_pivoted,
-        date_columns: response.date_columns || []
-      });
+      if (!success) {
+        throw lastError || new Error("All models failed");
+      }
     } catch (err) {
-      console.error(err);
-      setMappingError("AI mapping failed or timed out. Please map manually.");
-      fallbackMapping();
+      const errorMsg = err.message || String(err);
+      if (!errorMsg.includes('404')) {
+        console.error("AI Mapping error:", err);
+      } else {
+        console.warn("Gemini model not available for this API key. Using Smart Fallback.");
+      }
+      setMappingError("Using Smart Fallback mapping (AI unavailable).");
+      fallbackMapping(headers);
     } finally {
       setMappingLoading(false);
     }
   };
 
-  const fallbackMapping = () => {
+  const fallbackMapping = (headers) => {
+  console.log("Running Smart Fallback for headers:", headers);
+  console.log("RAW HEADERS FOR DEBUG:", JSON.stringify(headers));
+  setMappingError(null);
     const m = {};
-    rawHeaders.forEach(h => { m[h] = 'IGNORE'; });
-    setMapping(m);
+    const dateCols = [];
+    
+    headers.forEach(h => { 
+      const lower = String(h).toLowerCase().trim();
+      let target = 'IGNORE';
+      
+      // Student Info
+      if (lower === 'name' || lower === 'student name' || lower === 'full name' || lower.includes('student_name') || lower === 'student') {
+        target = 'student_name';
+      } else if (lower === 'usn' || lower.includes('usn') || lower.includes('university') || lower.includes('roll') || lower === 'id' || lower === 'reg' || lower.includes('registration')) {
+        target = 'usn';
+      } else if (lower.includes('email') || lower.includes('mail')) {
+        target = 'email';
+      } else if (lower.includes('branch') || lower.includes('dept') || lower.includes('course')) {
+        target = 'branch_code';
+      } else if (lower.includes('admission') || lower.includes('adm')) {
+        target = 'admission_number';
+      } else if (lower === 'sl no' || lower === 'no' || lower === 's.no' || lower === '#' || lower.includes('serial')) {
+        target = 'IGNORE';
+      }
+      
+    // Dates / Sessions (Pivoted Headers)
+    // Matches: 30/04, 30/4/26, 2026-05-01, Day 1, Session 1, 09-May, May 09, 09/05, etc.
+    const datePattern = /(\d{1,4}[\/\-\.]\d{1,2})|(\d{1,2}[\/\-\.]\d{1,4})|(\b(day|session|week|s|sess)\s*\d+)|(\d{1,2}[\s\-](jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec))|((jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[\s\-]\d{1,2})/i;
+    
+    if (lower === 'attendance' || lower === 'status' || lower === 'present' || lower.includes('attendance_status')) {
+      target = 'attendance_status';
+    } else if (datePattern.test(lower) || lower.includes('date') || (lower.length >= 4 && lower.length <= 12 && !isNaN(Date.parse(lower.replace(/-/g, ' '))))) {
+      target = 'date';
+      dateCols.push(h);
+    }
+    
+    m[h] = target;
+  });
+
+  // If NO dates were detected, but we have many columns, let's look for anything that looks like a session number
+  if (dateCols.length === 0 && headers.length > 5) {
+    console.log("No dates detected in 1st pass, trying numeric detection...");
+    headers.forEach(h => {
+      const lower = String(h).toLowerCase().trim();
+      if (m[h] === 'IGNORE' && /\d+/.test(lower) && lower.length <= 8) {
+        m[h] = 'date';
+        dateCols.push(h);
+      }
+    });
+  }
+
+  console.log("Smart Fallback Result:", m);
+  console.log("Detected Date Columns:", dateCols);
+  setMapping(m);
+    
+    setDetectedFormat(prev => ({
+      ...prev,
+      is_pivoted: dateCols.length > 1,
+      date_columns: dateCols
+    }));
   };
 
   const handleMappingChange = (col, val) => {
     setMapping(prev => ({ ...prev, [col]: val }));
   };
 
-  const handleStep2Next = () => {
+  const handleStep2Next = async () => {
     setStep(2);
-    runValidation();
+    await runValidation();
   };
 
   // --- STEP 3: UNPIVOT & VALIDATE ---
-  const runValidation = () => {
+  const runValidation = async () => {
     let unpivoted = [];
+    
+    // Fetch existing sessions for duplication check
+    const { data: existingSessions } = await supabase.from('sessions').select('date, topic');
+    const existingDates = new Set(existingSessions?.map(s => s.date) || []);
 
     // Parse logic simple implementation
     const parseDateStr = (dateStr, fmt) => {
-      // Basic fallback to standard Date parsing if not DD/M/YY
-      // In a real robust app, use date-fns. Here we'll do simple split for DD/M/YY
-      if (!dateStr) return null;
-      if (fmt === 'DD/M/YY' || fmt === 'DD/MM/YYYY') {
-        const parts = dateStr.split(/[-/]/);
-        if (parts.length === 3) {
-          let y = parseInt(parts[2]);
-          if (y < 100) y += 2000;
-          const m = parseInt(parts[1]).toString().padStart(2, '0');
-          const d = parseInt(parts[0]).toString().padStart(2, '0');
-          return `${y}-${m}-${d}`;
+      try {
+        if (!dateStr) return null;
+        
+        // Try to parse as a standard JS date first (handles ISO, some common formats)
+        const d = new Date(dateStr);
+        if (!isNaN(d.getTime())) {
+          return d.toISOString().split('T')[0];
         }
-      }
-      // Fallback
-      const d = new Date(dateStr);
-      if (isNaN(d.getTime())) return null;
-      return d.toISOString().split('T')[0];
+
+        // Custom DD/MM/YY parser
+        const parts = dateStr.split(/[\/\-]/);
+        if (parts.length === 3) {
+          let [day, month, year] = parts;
+          if (year.length === 2) year = '20' + year;
+          return `${year}-${month.padStart(2, '0')}-${day.padStart(2, '0')}`;
+        }
+        
+        // If it looks like 'Day X' or 'Session X', we keep it as is (will be session topic)
+        if (/day|session/i.test(dateStr)) return dateStr;
+
+        return null;
+      } catch (err) { return null; }
     };
 
-    const isPresent = (val, conv) => {
-      if (val === undefined || val === null || val === '') return null; // empty = no record
+    const isPresent = (val, convention) => {
+      if (val === undefined || val === null || val === "") return false; // Treat empty as Absent
+      if (typeof val === 'boolean') return val;
       const s = String(val).toUpperCase().trim();
-      if (s === 'TRUE' || s === 'P' || s === '1' || s === 'PRESENT' || s === 'Y' || s === 'YES') return true;
-      if (s === 'FALSE' || s === 'A' || s === '0' || s === 'ABSENT' || s === 'N' || s === 'NO') return false;
+      
+      if (convention === 'TRUE/FALSE') return s === 'TRUE' || s === 'T' || s === '1';
+      if (convention === 'P/A') return s === 'P' || s === 'PRESENT';
+      if (convention === '1/0') return s === '1';
+      
+      // Universal fallback check
+      if (['TRUE', 'P', '1', 'PRESENT', 'Y', 'YES', 'CHECKED', 'CORRECT'].includes(s)) return true;
+      if (['FALSE', 'A', '0', 'ABSENT', 'N', 'NO', 'UNCHECKED', 'WRONG'].includes(s)) return false;
+      
+      // Numeric fallback: if it's a number and > 0, treat as present (e.g. score or count)
+      if (!isNaN(parseFloat(val)) && parseFloat(val) > 0) return true;
+      if (!isNaN(parseFloat(val)) && parseFloat(val) === 0) return false;
+      
       return null;
     };
 
@@ -254,11 +426,18 @@ Schema:
           const present = isPresent(rawVal, detectedFormat.attendance_convention);
           
           if (present !== null) { // Skip empty cells
+            let parsed_date = parseDateStr(dateCol, detectedFormat.date_format);
+            
+            // Apply AI date suggestion if headers are missing/not dates
+            if (detectedFormat.missing_headers && detectedFormat.date_suggestions?.[dateCol]) {
+              parsed_date = detectedFormat.date_suggestions[dateCol];
+            }
+
             unpivoted.push({
               id: `${idx}-${dateCol}`,
               ...studentInfo,
               raw_date: dateCol,
-              parsed_date: parseDateStr(dateCol, detectedFormat.date_format),
+              parsed_date,
               present,
               status: 'clean',
               reason: '',
@@ -277,42 +456,68 @@ Schema:
           }
         });
         
-        if (!rec.student_name || String(rec.student_name).toLowerCase().includes('total')) return;
+        if (!rec.student_name && !rec.usn) return; // Skip completely blank rows
+        if (String(rec.student_name || "").toLowerCase().includes('total')) return; // Skip summary rows
 
-        rec.parsed_date = parseDateStr(rec.date, detectedFormat.date_format);
+        rec.parsed_date = parseDateStr(rec.date, detectedFormat.date_format) || detectedFormat.default_date;
         const present = isPresent(rec.attendance_status, detectedFormat.attendance_convention);
         
         if (present !== null) {
           rec.present = present;
-          unpivoted.push(rec);
+        } else {
+          rec.status = 'error';
+          rec.reason = 'Invalid Attendance Value';
         }
+
+        if (!rec.usn) {
+          rec.status = 'error';
+          rec.reason = 'Missing Student USN';
+        }
+
+        unpivoted.push(rec);
       });
     }
 
-    // Validation Pass
-    let stats = { clean: 0, warning: 0, error: 0 };
-    
-    unpivoted = unpivoted.map(rec => {
-      let status = 'clean';
-      let reason = [];
+    console.log("Starting Validation for rawData size:", rawData.length);
+    console.log("Current Mapping:", mapping);
+    console.log("Detected Format:", detectedFormat);
+    if (rawData.length > 0) console.log("Sample First Row:", rawData[0]);
 
-      if (!rec.student_name) { status = 'error'; reason.push("Missing name"); }
-      if (!rec.usn) { status = 'error'; reason.push("Missing USN"); }
-      if (!rec.parsed_date) { status = 'error'; reason.push(`Invalid date format (${rec.raw_date || rec.date})`); }
-      else if (new Date(rec.parsed_date) > new Date() || new Date(rec.parsed_date) < new Date('2025-08-04')) {
-        status = 'error'; reason.push("Date out of bounds");
+    // Validation Pass
+    let stats = { clean: 0, warning: 0, error: 0, conflict: 0 };
+    
+    unpivoted = unpivoted.map((rec, idx) => {
+      if (idx === 0) console.log("Processing first unpivoted record:", rec);
+      let status = rec.status || 'clean';
+      let reasons = rec.reason ? [rec.reason] : [];
+
+      // Field Validation
+      if (!rec.student_name) { if (status !== 'error') status = 'error'; reasons.push("Missing Name"); }
+      if (!rec.usn) { if (status !== 'error') status = 'error'; reasons.push("Missing USN"); }
+      if (rec.present === undefined || rec.present === null) { if (status !== 'error') status = 'error'; reasons.push("Invalid Attendance Value"); }
+      
+      // Date Validation
+      if (!rec.parsed_date) { 
+        status = 'error'; 
+        reasons.push("Missing Date"); 
       }
 
-      // Check student exists
-      if (rec.usn && !existingStudents.some(s => s.usn === rec.usn)) {
-        if (status !== 'error') {
+      // Business Logic Validation (Student Existence & Conflicts)
+      if (status !== 'error') {
+        const studentExists = existingStudents.some(s => s.usn === rec.usn);
+        if (!studentExists) {
           status = 'warning';
-          reason.push("New USN (will create student)");
+          reasons.push("New Student (OK)");
+        }
+
+        if (rec.parsed_date && existingDates.has(rec.parsed_date)) {
+          status = 'conflict';
+          reasons.push("Already Imported");
         }
       }
 
       stats[status]++;
-      return { ...rec, status, reason: reason.join(", ") };
+      return { ...rec, status, reason: [...new Set(reasons)].join(", ") };
     });
 
     setCandidates(unpivoted);
@@ -324,7 +529,7 @@ Schema:
     setCandidates(updated);
     
     // Recalc stats
-    let s = { clean: 0, warning: 0, error: 0 };
+    let s = { clean: 0, warning: 0, error: 0, conflict: 0 };
     updated.forEach(c => { if(c.status !== 'excluded') s[c.status]++; });
     setValidationStats(s);
   };
@@ -421,7 +626,20 @@ Schema:
         skipped_rows: candidates.length - imported
       }).eq('id', importId);
 
-      setImportResult({ success: true, imported, skipped: candidates.length - imported });
+      // Calculate Summary for UI
+      const studentStats = {};
+      validRows.forEach(r => {
+        if (!studentStats[r.usn]) studentStats[r.usn] = { name: r.student_name, count: 0 };
+        if (r.present) studentStats[r.usn].count++;
+      });
+
+      const sortedStats = Object.values(studentStats).sort((a, b) => b.count - a.count);
+      const summary = {
+        highest: sortedStats.slice(0, 3),
+        lowest: sortedStats.slice(-3).reverse()
+      };
+
+      setImportResult({ success: true, imported, skipped: candidates.length - imported, summary });
       fetchImportHistory();
 
     } catch (err) {
@@ -474,14 +692,41 @@ Schema:
           </label>
 
           {file && (
-            <div className="mt-6 flex items-center justify-between p-4 bg-surface-inset rounded-lg border border-subtle">
-              <div>
-                <p className="text-body font-medium text-primary">{file.name}</p>
-                <p className="text-caption text-secondary">{fileStats.rows} rows • {fileStats.cols} columns • {(fileStats.size / 1024).toFixed(1)} KB</p>
+            <div className="mt-6 space-y-6">
+              {file.name.endsWith('.xlsx') && sheets.length > 1 && (
+                <div className="p-4 bg-surface-inset rounded-xl border border-subtle">
+                  <p className="text-label uppercase text-tertiary mb-3">Select Sheets to Import</p>
+                  <div className="grid grid-cols-2 md:grid-cols-3 gap-3">
+                    {sheets.map(s => (
+                      <label key={s.name} className={`flex items-center gap-3 p-3 rounded-lg border cursor-pointer transition-all ${selectedSheets.includes(s.name) ? 'border-accent-glow bg-accent-glow-soft text-primary' : 'border-subtle bg-surface text-secondary'}`}>
+                        <input 
+                          type="checkbox" 
+                          checked={selectedSheets.includes(s.name)}
+                          onChange={() => {
+                            setSelectedSheets(prev => 
+                              prev.includes(s.name) ? prev.filter(x => x !== s.name) : [...prev, s.name]
+                            );
+                          }}
+                          className="w-4 h-4 rounded border-subtle text-accent-glow focus:ring-accent-glow"
+                        />
+                        <span className="text-body-sm truncate">{s.name}</span>
+                      </label>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <div className="flex items-center justify-between p-4 bg-surface-inset rounded-lg border border-subtle">
+                <div>
+                  <p className="text-body font-medium text-primary">{file.name}</p>
+                  <p className="text-caption text-secondary">
+                    {file.name.endsWith('.xlsx') ? `${sheets.length} sheets found` : `${fileStats.rows} rows detected`}
+                  </p>
+                </div>
+                <button onClick={handleStep1Next} className="btn-primary flex items-center gap-2">
+                  Next Step <ChevronRight size={16} />
+                </button>
               </div>
-              <button onClick={handleStep1Next} className="btn-primary flex items-center gap-2">
-                Next Step <ChevronRight size={16} />
-              </button>
             </div>
           )}
         </div>
@@ -495,22 +740,55 @@ Schema:
           {mappingLoading ? (
             <div className="flex flex-col items-center justify-center py-12">
               <div className="w-12 h-12 rounded-full border-4 border-accent-glow border-t-transparent animate-spin mb-4"></div>
-              <p className="text-body text-secondary">AI Agent is analyzing your headers...</p>
+              <p className="text-body text-secondary mb-4">AI Agent is analyzing your headers...</p>
+              <button 
+                onClick={() => { setMappingLoading(false); fallbackMapping(rawHeaders); }}
+                className="btn-secondary text-sm"
+              >
+                Skip AI & Map Manually
+              </button>
             </div>
           ) : (
             <div className="space-y-8">
               {mappingError && (
-                <div className="p-4 bg-warning-bg border border-warning-border rounded-lg text-warning-fg flex items-start gap-3">
-                  <AlertTriangle size={20} className="shrink-0" />
-                  <p className="text-body">{mappingError}</p>
+                <div className="p-4 bg-warning-bg border border-warning-border rounded-xl flex flex-col md:flex-row items-center justify-between gap-4">
+                  <div className="flex items-start gap-3 text-warning-fg">
+                    <AlertTriangle size={20} className="shrink-0 mt-0.5" />
+                    <p className="text-body">{mappingError}</p>
+                  </div>
                 </div>
               )}
 
-              <div className="flex flex-wrap gap-4 p-4 bg-surface-inset rounded-lg border border-subtle">
-                <div className="text-caption text-secondary uppercase tracking-wider w-full mb-1">AI Detected Format</div>
-                <div className="pill bg-surface border-subtle text-primary">Layout: {detectedFormat.is_pivoted ? 'Pivoted Dates' : 'Standard'}</div>
-                <div className="pill bg-surface border-subtle text-primary">Dates: {detectedFormat.date_format}</div>
-                <div className="pill bg-surface border-subtle text-primary">Attendance: {detectedFormat.attendance_convention}</div>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div className="flex flex-col gap-4 p-5 bg-accent-glow-soft border-2 border-accent-glow rounded-xl">
+                  <div className="text-label text-accent-glow font-bold uppercase tracking-wider w-full mb-1">Layout Settings</div>
+                  <label className="flex items-center gap-4 cursor-pointer p-2 hover:bg-white/50 rounded-lg transition-colors">
+                    <input 
+                      type="checkbox" 
+                      checked={detectedFormat.is_pivoted}
+                      onChange={(e) => setDetectedFormat(prev => ({ ...prev, is_pivoted: e.target.checked }))}
+                      className="w-6 h-6 rounded border-accent-glow text-accent-glow focus:ring-accent-glow"
+                    />
+                    <div>
+                      <span className="text-body font-bold text-primary block">Pivoted Layout (Dates in headers)</span>
+                      <span className="text-caption text-secondary">Check this if your CSV has dates as column names.</span>
+                    </div>
+                  </label>
+                </div>
+
+                <div className={`p-4 rounded-lg border ${detectedFormat.date_columns.length === 0 ? 'bg-warning-bg border-warning-border animate-pulse' : 'bg-surface-inset border-subtle'}`}>
+                  <div className="flex items-center justify-between mb-2">
+                    <div className="text-caption text-secondary uppercase tracking-wider">Default Date</div>
+                    {detectedFormat.date_columns.length === 0 && <span className="text-[10px] bg-warning-fg text-white px-1.5 py-0.5 rounded">REQUIRED</span>}
+                  </div>
+                  <p className="text-[11px] text-tertiary mb-3">No date columns found in CSV. Please pick a date for this import.</p>
+                  <input 
+                    type="date" 
+                    value={detectedFormat.default_date || new Date().toISOString().split('T')[0]}
+                    onChange={(e) => setDetectedFormat(prev => ({ ...prev, default_date: e.target.value }))}
+                    className="input w-full"
+                  />
+                </div>
               </div>
 
               <div className="overflow-x-auto">
@@ -566,6 +844,9 @@ Schema:
                 <span className="text-warning-fg">●</span> {validationStats.warning} Warnings
               </span>
               <span className="pill bg-surface-inset text-primary border-subtle">
+                <span className="text-accent-glow">●</span> {validationStats.conflict} Conflicts
+              </span>
+              <span className="pill bg-surface-inset text-primary border-subtle">
                 <span className="text-danger-fg">●</span> {validationStats.error} Errors
               </span>
             </div>
@@ -587,9 +868,10 @@ Schema:
                 {candidates.map((c) => (
                   <tr key={c.id} className={`${c.status === 'error' ? 'bg-danger-bg/5' : c.status === 'warning' ? 'bg-warning-bg/5' : ''}`}>
                     <td className="w-1">
-                      <div className={`w-1 h-full absolute left-0 top-0 bottom-0 ${c.status === 'clean' ? 'bg-success-fg' : c.status === 'error' ? 'bg-danger-fg' : c.status === 'warning' ? 'bg-warning-fg' : 'bg-tertiary'}`}></div>
+                      <div className={`w-1 h-full absolute left-0 top-0 bottom-0 ${c.status === 'clean' ? 'bg-success-fg' : c.status === 'error' ? 'bg-danger-fg' : c.status === 'warning' ? 'bg-warning-fg' : c.status === 'conflict' ? 'bg-accent-glow' : 'bg-tertiary'}`}></div>
                       {c.status === 'error' && <XCircle size={16} className="text-danger-fg" />}
                       {c.status === 'warning' && <AlertTriangle size={16} className="text-warning-fg" />}
+                      {c.status === 'conflict' && <AlertTriangle size={16} className="text-accent-glow" />}
                       {c.status === 'clean' && <CheckCircle2 size={16} className="text-success-fg" />}
                     </td>
                     <td>{c.student_name}</td>
@@ -615,10 +897,10 @@ Schema:
             <button onClick={() => setStep(1)} className="btn-secondary">Back</button>
             <button 
               onClick={handleStep3Next} 
-              disabled={validationStats.error > 0} 
+              disabled={validationStats.clean === 0 && validationStats.warning === 0} 
               className="btn-primary disabled:opacity-50"
             >
-              {validationStats.error > 0 ? 'Fix Errors to Continue' : 'Start Import'}
+              {validationStats.error > 0 ? `Import ${validationStats.clean + validationStats.warning} Valid Records (Skip ${validationStats.error} Errors)` : 'Start Import'}
             </button>
           </div>
         </div>
@@ -654,6 +936,33 @@ Schema:
                     Imported <span className="text-primary font-bold">{importResult.imported}</span> attendance records.<br/>
                     Skipped {importResult.skipped} records.
                   </p>
+
+                  {importResult.summary && (
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mt-8 max-w-2xl mx-auto">
+                      <div className="p-4 bg-success-bg/20 border border-success-border rounded-xl">
+                        <p className="text-label text-success-fg font-bold mb-2">Highest Attendance</p>
+                        <div className="space-y-2">
+                          {importResult.summary.highest.map((s, i) => (
+                            <div key={i} className="flex justify-between items-center">
+                              <span className="text-body font-medium text-primary">{s.name}</span>
+                              <span className="pill-success text-micro">{s.count} sessions</span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                      <div className="p-4 bg-danger-bg/20 border border-danger-border rounded-xl">
+                        <p className="text-label text-danger-fg font-bold mb-2">Lowest Attendance</p>
+                        <div className="space-y-2">
+                          {importResult.summary.lowest.map((s, i) => (
+                            <div key={i} className="flex justify-between items-center">
+                              <span className="text-body font-medium text-primary">{s.name}</span>
+                              <span className="pill-danger text-micro">{s.count} sessions</span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+                  )}
                   <div className="pt-6">
                     <button onClick={resetPipeline} className="btn-primary">Upload Another File</button>
                     <button onClick={() => navigate('/dashboard')} className="btn-secondary ml-4">Go to Dashboard</button>

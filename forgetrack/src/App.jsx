@@ -12,6 +12,7 @@ import { MarkAttendance } from './pages/Mentor/MarkAttendance';
 import { StudentHistory } from './pages/Mentor/StudentHistory';
 import { MaterialsLibrary } from './pages/Mentor/MaterialsLibrary';
 import { CSVUpload } from './pages/Mentor/CSVUpload';
+import { ManageStudents } from './pages/Mentor/ManageStudents';
 
 // Student Pages
 import { MyAttendance } from './pages/Student/MyAttendance';
@@ -49,6 +50,7 @@ function AppRoutes() {
           <Route path="/attendance" element={<MarkAttendance />} />
           <Route path="/history" element={<StudentHistory />} />
           <Route path="/materials" element={<MaterialsLibrary />} />
+          <Route path="/students" element={<ManageStudents />} />
           <Route path="/upload" element={<CSVUpload />} />
         </Route>
       </Route>

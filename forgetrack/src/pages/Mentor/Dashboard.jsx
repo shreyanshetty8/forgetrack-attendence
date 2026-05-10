@@ -1,7 +1,7 @@
 import { useState, useEffect } from 'react';
 import { useAuth } from '../../contexts/AuthContext';
 import { supabase } from '../../lib/supabase';
-import { Calendar, Users, Activity, Clock, Plus, BookOpen, Upload } from 'lucide-react';
+import { Calendar, Users, Activity, Clock, Plus, BookOpen, Upload, CheckSquare } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 
 const TickerItem = ({ icon: Icon, label, value }) => (
@@ -49,13 +49,31 @@ export const Dashboard = () => {
           supabase.from('sessions').select('*', { count: 'exact', head: true }),
           supabase.from('students').select('*', { count: 'exact', head: true }).eq('is_active', true),
           supabase.from('sessions').select('date').lt('date', today).order('date', { ascending: false }).limit(1),
-          supabase.from('attendance').select('present')
+          supabase.from('attendance').select('present, student_id, students(name)')
         ]);
 
+        let highest = 'N/A';
+        let lowest = 'N/A';
         let overallPercentage = '-';
+        
         if (allAttendance && allAttendance.length > 0) {
           const presentCount = allAttendance.filter(a => a.present).length;
           overallPercentage = `${Math.round((presentCount / allAttendance.length) * 100)}%`;
+
+          const studentStats = {};
+          allAttendance.forEach(a => {
+            if (!a.students) return;
+            const sid = a.student_id;
+            if (!studentStats[sid]) studentStats[sid] = { name: a.students.name, present: 0, total: 0 };
+            studentStats[sid].total++;
+            if (a.present) studentStats[sid].present++;
+          });
+          
+          const sorted = Object.values(studentStats).sort((a, b) => (b.present / b.total) - (a.present / a.total));
+          if (sorted.length > 0) {
+            highest = sorted[0].name;
+            lowest = sorted[sorted.length - 1].name;
+          }
         }
 
         setTickerData({
@@ -66,7 +84,8 @@ export const Dashboard = () => {
         });
 
         // 2. Today's Session
-        const { data: tSession } = await supabase.from('sessions').select('*').eq('date', today).single();
+        const { data: tSessionArray } = await supabase.from('sessions').select('*').eq('date', today).limit(1);
+        const tSession = tSessionArray && tSessionArray.length > 0 ? tSessionArray[0] : null;
         setTodaySession(tSession || null);
 
         // 3. Today's Attendance
@@ -90,8 +109,8 @@ export const Dashboard = () => {
         // 4. Program Overview
         setOverview({
           avgAttendance: overallPercentage,
-          highestStudent: 'Ravi Kumar', // hardcoded for demo, normally needs a complex group by query or RPC
-          lowestStudent: 'Divya Kulkarni'
+          highestStudent: highest,
+          lowestStudent: lowest
         });
 
         // 5. Recent Activity

@@ -38,7 +38,8 @@ export const MarkAttendance = () => {
       setStudents(stdData || []);
       
       // Fetch session for date
-      const { data: sessData } = await supabase.from('sessions').select('*').eq('date', date).single();
+      const { data: sessArray } = await supabase.from('sessions').select('*').eq('date', date).limit(1);
+      const sessData = sessArray && sessArray.length > 0 ? sessArray[0] : null;
       
       if (sessData) {
         setSession(sessData);
@@ -143,7 +144,6 @@ export const MarkAttendance = () => {
           type="date" 
           value={date} 
           onChange={(e) => setDate(e.target.value)}
-          max={today}
           min="2025-08-04"
           className="input w-full max-w-xs font-mono"
         />
@@ -184,15 +184,20 @@ export const MarkAttendance = () => {
               <p className="text-caption text-secondary mt-1">Duration: {session.duration_hours}h • {session.session_type}</p>
             </div>
             <div className="flex gap-3">
-              <button onClick={() => toggleAll(true)} className="btn-secondary text-sm h-8 py-0">Select All Present</button>
-              <button onClick={() => toggleAll(false)} className="btn-secondary text-sm h-8 py-0 border-danger-border text-danger-fg">Select All Absent</button>
+              <button type="button" onClick={() => toggleAll(true)} className="btn-secondary text-sm h-8 py-0">Select All Present</button>
+              <button type="button" onClick={() => toggleAll(false)} className="btn-secondary text-sm h-8 py-0 border-danger-border text-danger-fg">Select All Absent</button>
             </div>
           </div>
 
           {/* Student List */}
           <div className="divide-y divide-subtle">
-            {students.map(student => (
-              <label key={student.id} className="flex items-center justify-between p-4 hover:bg-surface-inset cursor-pointer transition-colors">
+            {students.length === 0 ? (
+              <div className="p-12 text-center">
+                <p className="text-body text-secondary">No students found. Please check your database permissions or add students in the Manage Students page.</p>
+              </div>
+            ) : (
+              students.map(student => (
+                <label key={student.id} className="flex items-center justify-between p-4 hover:bg-surface-inset cursor-pointer transition-colors">
                 <div className="flex items-center gap-4">
                   <div className="relative flex items-center justify-center w-6 h-6">
                     <input 
@@ -208,9 +213,10 @@ export const MarkAttendance = () => {
                     <div className="text-caption font-mono text-tertiary">{student.usn}</div>
                   </div>
                 </div>
-                <span className="pill bg-surface-raised text-secondary border-subtle text-micro">{student.branch_code}</span>
-              </label>
-            ))}
+                  <span className="pill bg-surface-raised text-secondary border-subtle text-micro">{student.branch_code}</span>
+                </label>
+              ))
+            )}
           </div>
         </div>
       )}

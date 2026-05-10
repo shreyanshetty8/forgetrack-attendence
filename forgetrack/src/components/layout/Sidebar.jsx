@@ -1,13 +1,13 @@
 import { NavLink } from 'react-router-dom';
 import { useAuth } from '../../contexts/AuthContext';
-import { 
-  LayoutDashboard, 
-  CheckSquare, 
-  Users, 
-  BookOpen, 
-  Upload, 
-  UserCheck, 
-  Calendar, 
+import {
+  LayoutDashboard,
+  CheckSquare,
+  Users,
+  BookOpen,
+  Upload,
+  UserCheck,
+  Calendar,
   LogOut,
   ChevronLeft
 } from 'lucide-react';
@@ -17,25 +17,34 @@ export const Sidebar = () => {
   const displayName = user?.user_metadata?.display_name || user?.email?.split('@')[0] || 'User';
 
   const mentorNav = [
-    { label: 'Overview', items: [
-      { to: '/dashboard', icon: LayoutDashboard, text: 'Dashboard' }
-    ]},
-    { label: 'Activity', items: [
-      { to: '/attendance', icon: CheckSquare, text: 'Mark Attendance' },
-      { to: '/history', icon: Users, text: 'Student History' },
-      { to: '/materials', icon: BookOpen, text: 'Materials' },
-    ]},
-    { label: 'Data', items: [
-      { to: '/upload', icon: Upload, text: 'Upload CSV' }
-    ]}
+    {
+      label: 'Overview', items: [
+        { to: '/dashboard', icon: LayoutDashboard, text: 'Dashboard' }
+      ]
+    },
+    {
+      label: 'Activity', items: [
+        { to: '/attendance', icon: CheckSquare, text: 'Mark Attendance' },
+        { to: '/history', icon: Users, text: 'Student History' },
+        { to: '/students', icon: Users, text: 'Manage Students' },
+        { to: '/materials', icon: BookOpen, text: 'Materials' },
+      ]
+    },
+    {
+      label: 'Data', items: [
+        { to: '/upload', icon: Upload, text: 'Upload CSV' }
+      ]
+    }
   ];
 
   const studentNav = [
-    { label: 'Overview', items: [
-      { to: '/me/attendance', icon: UserCheck, text: 'My Attendance' },
-      { to: '/me/upcoming', icon: Calendar, text: 'Upcoming' },
-      { to: '/me/materials', icon: BookOpen, text: 'Materials' },
-    ]}
+    {
+      label: 'Overview', items: [
+        { to: '/me/attendance', icon: UserCheck, text: 'My Attendance' },
+        { to: '/me/upcoming', icon: Calendar, text: 'Upcoming' },
+        { to: '/me/materials', icon: BookOpen, text: 'Materials' },
+      ]
+    }
   ];
 
   const navGroups = role === 'mentor' ? mentorNav : studentNav;
@@ -71,8 +80,8 @@ export const Sidebar = () => {
                   to={item.to}
                   className={({ isActive }) => `
                     flex items-center gap-3 px-3 py-2.5 rounded-lg text-body transition-colors
-                    ${isActive 
-                      ? 'bg-surface-raised text-primary shadow-[inset_2px_0_0_0_var(--accent-glow)]' 
+                    ${isActive
+                      ? 'bg-surface-raised text-primary shadow-[inset_2px_0_0_0_var(--accent-glow)]'
                       : 'text-secondary hover:bg-surface hover:text-primary'
                     }
                   `}
@@ -84,10 +93,10 @@ export const Sidebar = () => {
             </div>
           </div>
         ))}
-        
+
         <div>
           <div className="text-label text-tertiary mb-3 px-2">Account</div>
-          <button 
+          <button
             onClick={signOut}
             className="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-body text-secondary hover:bg-surface hover:text-primary transition-colors"
           >

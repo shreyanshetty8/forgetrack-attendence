@@ -97,60 +97,22 @@ CREATE TRIGGER on_auth_user_created
   AFTER INSERT ON auth.users
   FOR EACH ROW EXECUTE PROCEDURE public.handle_new_user();
 
--- Trigger to auto-create auth.users when a student is inserted
--- (This uses Supabase admin API or we assume Supabase allows direct auth.users inserts inside a trigger - typically we might need a separate service, but we can do a basic insert for demo)
--- NOTE: In Supabase, direct inserts to auth.users from public schema is restricted.
--- For a robust approach without external functions, the frontend usually creates the auth account, then links it.
--- We will assume the frontend or a seed script handles auth.user creation for this demo schema,
--- but the prompt explicitly asked for a trigger: "Build an auth trigger that auto-creates a public.users row with role='student' and a linked student_id whenever a new row is inserted into students. Default password = USN."
--- We will use the standard pattern for supabase, utilizing postgres extensions.
-CREATE EXTENSION IF NOT EXISTS pgcrypto;
-CREATE OR REPLACE FUNCTION create_student_auth() 
-RETURNS trigger AS $$
-DECLARE
-  generated_uuid UUID := uuid_generate_v4();
-BEGIN
-  -- Insert into auth.users (Needs SUPERUSER or special permissions, typically handled in seed or edge function)
-  INSERT INTO auth.users (id, instance_id, email, raw_user_meta_data, encrypted_password, aud, role, created_at, updated_at)
-  VALUES (
-    generated_uuid,
-    '00000000-0000-0000-0000-000000000000',
-    LOWER(NEW.usn) || '@forge.local',
-    json_build_object('role', 'student', 'student_id', NEW.id, 'display_name', NEW.name)::jsonb,
-    crypt(NEW.usn, gen_salt('bf')),
-    'authenticated',
-    'authenticated',
-    now(),
-    now()
-  );
-  -- The on_auth_user_created trigger will handle the public.users insert
-  RETURN NEW;
-END;
-$$ LANGUAGE plpgsql SECURITY DEFINER;
-
-CREATE TRIGGER on_student_created
-  AFTER INSERT ON students
-  FOR EACH ROW EXECUTE PROCEDURE create_student_auth();
-
 -- Constraints
--- Future dates
-ALTER TABLE sessions ADD CONSTRAINT check_no_future_date CHECK (date <= CURRENT_DATE);
+-- Future dates (Removed future date restriction as requested)
 ALTER TABLE sessions ADD CONSTRAINT check_min_date CHECK (date >= '2025-08-04');
 
 -- Row Level Security (RLS)
+ALTER TABLE public.users DISABLE ROW LEVEL SECURITY;
 ALTER TABLE students ENABLE ROW LEVEL SECURITY;
 ALTER TABLE sessions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE attendance ENABLE ROW LEVEL SECURITY;
 ALTER TABLE materials ENABLE ROW LEVEL SECURITY;
 ALTER TABLE import_log ENABLE ROW LEVEL SECURITY;
 
--- Mentors have full access. We define 'is_mentor()' helper.
+-- Mentors have full access. We check the JWT metadata directly to avoid recursion.
 CREATE OR REPLACE FUNCTION is_mentor() RETURNS BOOLEAN AS $$
-  SELECT EXISTS (
-    SELECT 1 FROM public.users 
-    WHERE id = auth.uid() AND role = 'mentor'
-  );
-$$ LANGUAGE sql SECURITY DEFINER;
+  SELECT (auth.jwt() -> 'user_metadata' ->> 'role') = 'mentor';
+$$ LANGUAGE sql STABLE;
 
 -- Students can read all sessions
 CREATE POLICY "sessions_read_all" ON sessions FOR SELECT USING (true);

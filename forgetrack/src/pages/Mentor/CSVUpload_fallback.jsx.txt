@@ -1,0 +1,45 @@
+  const fallbackMapping = (headers) => {
+    console.log("Running Smart Fallback for headers:", headers);
+    setMappingError(null);
+    const m = {};
+    const dateCols = [];
+    
+    headers.forEach(h => { 
+      const lower = String(h).toLowerCase().trim();
+      let target = 'IGNORE';
+      
+      // Student Info
+      if (lower === 'name' || lower === 'student name' || lower === 'full name' || lower.includes('student_name')) {
+        target = 'name';
+      } else if (lower === 'usn' || lower.includes('usn') || lower.includes('university') || lower.includes('roll') || lower === 'id') {
+        target = 'usn';
+      } else if (lower.includes('email') || lower.includes('mail')) {
+        target = 'email';
+      } else if (lower.includes('branch') || lower.includes('dept')) {
+        target = 'branch_code';
+      } else if (lower.includes('admission') || lower.includes('adm')) {
+        target = 'admission_number';
+      }
+      
+      // Dates / Sessions (Pivoted Headers)
+      // Matches: 30/04, 30/4/26, 2026-05-01, Day 1, Session 1, etc.
+      const datePattern = /(\d{1,4}[\/\-]\d{1,2}[\/\-]\d{1,4})|(\d{1,2}[\/\-]\d{1,2})|(\bday\s*\d+)|(\bsession\s*\d+)/i;
+      if (datePattern.test(lower) || lower.includes('date') || lower.includes('attendance')) {
+        target = 'date';
+        dateCols.push(h);
+      }
+      
+      m[h] = target;
+    });
+
+    console.log("Smart Fallback Result:", m);
+    setMapping(m);
+    
+    if (dateCols.length > 1) {
+      setDetectedFormat(prev => ({
+        ...prev,
+        is_pivoted: true,
+        date_columns: dateCols
+      }));
+    }
+  };

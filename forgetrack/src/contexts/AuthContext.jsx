@@ -43,15 +43,24 @@ export const AuthProvider = ({ children }) => {
 
     // Listen for changes on auth state (logged in, signed out, etc.)
     const { data: { subscription } } = supabase.auth.onAuthStateChange(async (_event, session) => {
+      setLoading(true);
       setUser(session?.user || null);
+      
       if (session?.user) {
-        const { data: userData } = await supabase
-          .from('users')
-          .select('role')
-          .eq('id', session.user.id)
-          .single();
+        // Try to get role from user_metadata first (fastest)
+        let detectedRole = session.user.user_metadata?.role;
         
-        setRole(userData?.role || session.user.user_metadata?.role || null);
+        // If not in metadata, try database (fallback)
+        if (!detectedRole) {
+          const { data: userData } = await supabase
+            .from('users')
+            .select('role')
+            .eq('id', session.user.id)
+            .single();
+          detectedRole = userData?.role;
+        }
+        
+        setRole(detectedRole || null);
       } else {
         setRole(null);
       }
